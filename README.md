@@ -50,11 +50,12 @@ Nothing runs on the host but Docker.
 
 ## Quick start
 
-On the host:
+[INSTALL.md](INSTALL.md) walks through the whole setup step by step. The short version, on the host:
 
 ```sh
 sudo install -d -o $USER -g $USER /srv/musicbox /srv/volumes
-install -d /srv/volumes/aurral/config /srv/volumes/media/downloads/aurral
+install -d /srv/volumes/aurral/config /srv/volumes/media/downloads/aurral /srv/volumes/gluetun
+install -m 600 /dev/null /srv/volumes/gluetun/wg0.conf
 # with slskd:
 install -d /srv/volumes/slskd \
   /srv/volumes/media/downloads/slskd/complete \
@@ -86,11 +87,13 @@ Tidarr, HTTPS and port forwarding each have a setup section in `docs/stack.md`.
 | `scripts/portforward` | yes | What the portforward service runs |
 | `portforward/` | yes | Image for the portforward service |
 | `caddy/` | yes | Image and config for the HTTPS frontend |
+| `INSTALL.md` | yes | Step by step setup guide |
 | `docs/` | yes | Design, deploy and operations notes |
 | `.env` | no | This install's settings and secrets |
 | `private/` | no | WireGuard configs, tokens, install notes |
 
 ## Docs
 
+* [Install](INSTALL.md): step by step setup, from requirements to a working stack.
 * [Stack](docs/stack.md): design, setup, slskd, Tidarr, HTTPS, restarts, known issues, Docker access, the VPN config, switching servers and port forwarding.
 * [Deploy](docs/deploy.md): syncing a local copy to the host.
