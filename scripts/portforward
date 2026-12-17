@@ -1,0 +1,58 @@
+#!/bin/sh
+# Keeps a port forwarded through the VPN for slskd's Soulseek listen port, with the help of a provider script.
+# Runs inside gluetun's network, so its requests go through the tunnel. It has no Docker access:
+# it saves the port to /state/listen-port, and wg-resolve restarts gluetun and its clients when that changes.
+# wg-resolve also restarts this service whenever gluetun restarts, so a new VPN server gets checked at once.
+#
+# The provider script, mounted at /provider, defines:
+#   forward_port CURRENT   print a forwarded port that stays valid for a while yet, creating one if needed
+#   forward_release PORT   remove a forward that is no longer used (optional)
+#   forward_check PORT     print whether PORT is reachable from the internet (optional)
+# It can use tunnel_curl, TUNNEL_IPV4 and a secret at /secret.
+state=/state/listen-port
+interval=${PORTFORWARD_INTERVAL:-21600}
+
+tunnel_curl() {
+  curl "$@"
+}
+
+forward_release() { :; }
+forward_check() { :; }
+. /provider
+
+update_forward() {
+  TUNNEL_IPV4=$(ip -4 -o addr show tun0 | awk '{print $4}' | cut -d/ -f1)
+  old=$(cat "$state" 2>/dev/null)
+  if [ -z "$old" ]; then old=$DEFAULT_PORT; fi
+
+  port=$(forward_port "$old")
+  if ! echo "$port" | grep -qxE '[0-9]+'; then
+    echo "no forwarded port from the provider, keeping $old"
+    return 1
+  fi
+
+  if [ "$port" = "$old" ] && [ -s "$state" ]; then
+    echo "port $port is forwarded. $(forward_check "$port")"
+    return 0
+  fi
+
+  echo "$port" > "$state.tmp"
+  chmod 644 "$state.tmp"
+  mv "$state.tmp" "$state"
+  if [ "$port" = "$old" ]; then
+    echo "port $port is forwarded, saved"
+    return 0
+  fi
+  echo "port changed from $old to $port, wg-resolve will restart gluetun and its clients"
+  forward_release "$old"
+}
+
+# Give gluetun's other clients time to start, so the first check sees slskd listening.
+sleep 60
+while true; do
+  if update_forward; then
+    sleep "$interval"
+  else
+    sleep 900
+  fi
+done

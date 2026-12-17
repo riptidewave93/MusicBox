@@ -1,0 +1,103 @@
+#!/bin/sh
+# gluetun only accepts an IP as the WireGuard Endpoint. This keeps /out/wg0.conf equal to /wg/source.conf
+# with its Endpoint hostname resolved, and restarts gluetun and its clients when the result changes.
+# It is also the one place that restarts things: when the forwarded port in /portforward/listen-port
+# changes, and when gluetun restarts on its own, which leaves its clients without a network.
+# Docker access goes through the socket proxy, which only allows listing, inspecting, start and restart.
+src=/wg/source.conf
+out=/out/wg0.conf
+port_file=/portforward/listen-port
+interval=${RESOLVE_INTERVAL:-900}
+project=$(docker inspect -f '{{index .Config.Labels "com.docker.compose.project"}}' "$HOSTNAME")
+in_project="label=com.docker.compose.project=$project"
+
+gluetun_id() {
+  docker ps -q --filter "$in_project" --filter label=com.docker.compose.service=gluetun
+}
+
+gluetun_started() {
+  docker inspect -f '{{.State.StartedAt}}' "$(gluetun_id)" 2>/dev/null
+}
+
+listen_port() {
+  port=$(cat "$port_file" 2>/dev/null)
+  echo "${port:-$DEFAULT_PORT}"
+}
+
+restart_clients() {
+  docker ps -q --filter "$in_project" --filter label=deunhealth.restart.on.unhealthy=true | xargs -r docker restart > /dev/null
+}
+
+restart_gluetun_and_clients() {
+  gluetun=$(gluetun_id)
+  if [ -z "$gluetun" ]; then return; fi
+  docker restart "$gluetun" > /dev/null
+  restart_clients
+  last_start=$(gluetun_started)
+}
+
+update_config() {
+  endpoint=$(sed -n 's/^Endpoint *= *//p' "$src")
+  host=${endpoint%:*}
+  port=${endpoint##*:}
+  ips=$(getent ahostsv4 "$host" | awk '{print $1}' | sort -u)
+  current=$(sed -n 's/^Endpoint *= *\(.*\):.*/\1/p' "$out" 2>/dev/null)
+
+  if [ -z "$ips" ]; then
+    echo "cannot resolve $host, keeping the last config"
+    return
+  fi
+
+  # Keep the current IP while it is still one of the host's addresses, so a round robin pool does not cause restarts.
+  ip=$(echo "$ips" | head -1)
+  current_still_valid=false
+  if echo "$ips" | grep -qx "$current"; then current_still_valid=true; fi
+  if $current_still_valid; then ip=$current; fi
+
+  tmp=$out.tmp
+  sed "s/^Endpoint *= *.*/Endpoint = $ip:$port/" "$src" > "$tmp"
+  chmod 600 "$tmp"
+  if cmp -s "$tmp" "$out"; then
+    rm "$tmp"
+    echo "$host is $ip, unchanged"
+    return
+  fi
+  mv "$tmp" "$out"
+  echo "$host is $ip, config updated"
+  if [ -n "$(gluetun_id)" ]; then
+    echo "restarting gluetun and its clients to load it"
+    restart_gluetun_and_clients
+  fi
+}
+
+update_config
+
+# A power cut during `docker compose up` can leave containers in Created, which Docker skips at boot.
+# Wait for any running `up` to finish, then start them, gluetun first.
+sleep 120
+docker ps -aq --filter "$in_project" --filter status=created --filter label=com.docker.compose.service=gluetun | xargs -r docker start > /dev/null
+docker ps -aq --filter "$in_project" --filter status=created | xargs -r docker start > /dev/null
+
+last_start=$(gluetun_started)
+last_port=$(listen_port)
+next_resolve=$(( $(date +%s) + interval ))
+while true; do
+  sleep 30
+  started=$(gluetun_started)
+  port=$(listen_port)
+
+  if [ "$port" != "$last_port" ]; then
+    echo "forwarded port changed from $last_port to $port, restarting gluetun and its clients"
+    last_port=$port
+    restart_gluetun_and_clients
+  elif [ -n "$started" ] && [ "$started" != "$last_start" ]; then
+    echo "gluetun restarted, restarting its clients"
+    restart_clients
+    last_start=$started
+  fi
+
+  if [ "$(date +%s)" -ge "$next_resolve" ]; then
+    update_config
+    next_resolve=$(( $(date +%s) + interval ))
+  fi
+done

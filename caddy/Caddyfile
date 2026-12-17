@@ -1,0 +1,14 @@
+# ACME_CHALLENGE picks one of these. dns proves the domain through the DNS provider's API, so the host
+# needs no inbound internet access. http needs ports 80 and 443 reachable from the internet.
+(tls-dns) {
+	tls {
+		dns {$ACME_DNS}
+	}
+}
+(tls-http) {
+}
+
+{$HTTPS_DOMAIN} {
+	import tls-{$ACME_CHALLENGE:dns}
+	reverse_proxy gluetun:3001
+}

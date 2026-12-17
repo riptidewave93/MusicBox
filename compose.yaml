@@ -1,0 +1,271 @@
+services:
+  # The only service holding the Docker socket. Others reach it on the internal docker-api network,
+  # and it only lets through listing, inspecting, events, start and restart. Creating containers,
+  # exec and everything else is refused.
+  socket-proxy:
+    image: lscr.io/linuxserver/socket-proxy:latest
+    restart: unless-stopped
+    read_only: true
+    tmpfs:
+      - /run:rw,mode=1777
+    environment:
+      - CONTAINERS=1
+      - EVENTS=1
+      - ALLOW_START=1
+      - ALLOW_RESTARTS=1
+      - POST=0
+    networks: [docker-api]
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+
+  wg-resolve:
+    image: docker:29-cli
+    restart: unless-stopped
+    entrypoint: ["/usr/local/bin/wg-resolve"]
+    depends_on: [socket-proxy]
+    networks: [default, docker-api]
+    environment:
+      - DOCKER_HOST=tcp://socket-proxy:2375
+      - DEFAULT_PORT=${SLSK_LISTEN_PORT:-50300}
+    healthcheck:
+      test: ["CMD", "test", "-s", "/out/wg0.conf"]
+      interval: 5s
+      retries: 12
+    volumes:
+      - ./scripts/wg-resolve:/usr/local/bin/wg-resolve:ro
+      - ${WG_CONFIG:-./private/wg0.conf}:/wg/source.conf:ro
+      - ${VOLUMES_DIR:-/srv/volumes}/gluetun:/out
+      - ${VOLUMES_DIR:-/srv/volumes}/portforward:/portforward:ro
+
+  gluetun:
+    image: qmcgaw/gluetun:latest
+    restart: unless-stopped
+    depends_on:
+      wg-resolve:
+        condition: service_healthy
+    cap_add:
+      - NET_ADMIN
+    devices:
+      - /dev/net/tun:/dev/net/tun
+    # Bigger queues for incoming connections in this network, which slskd shares. A broad search makes thousands
+    # of peers connect at once to deliver results. With the default 4096 most are turned away, they fall back to
+    # asking the Soulseek server to relay, and the server then floods slskd and drops its connection.
+    sysctls:
+      - net.core.somaxconn=65535
+      - net.ipv4.tcp_max_syn_backlog=65535
+    # Opens the port the portforward service saved, if any, in place of SLSK_LISTEN_PORT.
+    entrypoint:
+      - /bin/sh
+      - -c
+      - 'p=$$(cat /portforward/listen-port 2>/dev/null); export FIREWALL_VPN_INPUT_PORTS=$${p:-$$FIREWALL_VPN_INPUT_PORTS}; exec /gluetun-entrypoint'
+    ports:
+      - "${BIND_ADDRESS:-127.0.0.1}:3001:3001"
+      - "${SLSKD_BIND_ADDRESS:-${BIND_ADDRESS:-127.0.0.1}}:5030:5030"
+      - "${TIDARR_BIND_ADDRESS:-${BIND_ADDRESS:-127.0.0.1}}:8484:8484"
+      # gluetun's HTTP proxy, for a browser to use the VPN over an SSH tunnel. Host only, and off unless VPN_HTTP_PROXY=on.
+      - "127.0.0.1:8888:8888"
+    environment:
+      - VPN_SERVICE_PROVIDER=custom
+      - VPN_TYPE=wireguard
+      - FIREWALL_VPN_INPUT_PORTS=${SLSK_LISTEN_PORT:-50300}
+      - HTTPPROXY=${VPN_HTTP_PROXY:-off}
+      - HTTPPROXY_STEALTH=on
+      # DNS over TLS through the tunnel. A second provider keeps DNS working if one is unreachable.
+      - DNS_UPSTREAM_RESOLVERS=${VPN_DNS_RESOLVERS:-cloudflare,google}
+      # - FIREWALL_OUTBOUND_SUBNETS=192.168.1.0/24
+    volumes:
+      # Written by the wg-resolve service from WG_CONFIG, with the Endpoint resolved to an IP.
+      - ${VOLUMES_DIR:-/srv/volumes}/gluetun/wg0.conf:/gluetun/wireguard/wg0.conf:ro
+      - ${VOLUMES_DIR:-/srv/volumes}/portforward:/portforward:ro
+
+  aurral:
+    image: ghcr.io/lklynet/aurral:latest
+    restart: unless-stopped
+    network_mode: "service:gluetun"
+    depends_on:
+      gluetun:
+        condition: service_healthy
+    labels:
+      - deunhealth.restart.on.unhealthy=true
+    healthcheck:
+      # Fails when a gluetun restart left this container in a dead network namespace.
+      test: ["CMD", "node", "-e", "require('net').connect(8000,'127.0.0.1').on('connect',()=>process.exit(0)).on('error',()=>process.exit(1))"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 60s
+    environment:
+      - PUID=${PUID:-1000}
+      - PGID=${PGID:-1000}
+    volumes:
+      - ${VOLUMES_DIR:-/srv/volumes}/aurral/config:/config
+      - ${VOLUMES_DIR:-/srv/volumes}/media:/data
+
+  # Optional, profile "slskd": the Soulseek client, for Aurral to use as a source.
+  slskd:
+    profiles: ["slskd"]
+    # SLSKD_TAG pins a version. See Known issues in docs/stack.md before changing it.
+    image: slskd/slskd:${SLSKD_TAG:-latest}
+    restart: unless-stopped
+    network_mode: "service:gluetun"
+    depends_on:
+      gluetun:
+        condition: service_healthy
+    user: "${PUID:-1000}:${PGID:-1000}"
+    # Listens on the port the portforward service saved, if any, in place of SLSK_LISTEN_PORT.
+    command:
+      - sh
+      - -c
+      - 'p=$$(cat /portforward/listen-port 2>/dev/null); export SLSKD_SLSK_LISTEN_PORT=$${p:-$$SLSKD_SLSK_LISTEN_PORT}; exec ./slskd'
+    labels:
+      - deunhealth.restart.on.unhealthy=true
+    healthcheck:
+      # wget exits 4 only when nothing answers, so any reply from gluetun's control port means the network is shared.
+      test: ["CMD-SHELL", "wget -q -T 5 -O /dev/null http://localhost:5030/health && { wget -q -T 5 -O /dev/null http://127.0.0.1:8000/; [ $$? -ne 4 ]; }"]
+      interval: 30s
+      timeout: 15s
+      retries: 3
+      start_period: 60s
+    environment:
+      - SLSKD_SLSK_USERNAME=${SLSK_USERNAME:-}
+      - SLSKD_SLSK_PASSWORD=${SLSK_PASSWORD:-}
+      - SLSKD_SLSK_LISTEN_PORT=${SLSK_LISTEN_PORT:-50300}
+      - SLSKD_USERNAME=${SLSKD_WEB_USERNAME:-}
+      - SLSKD_PASSWORD=${SLSKD_WEB_PASSWORD:-}
+      - SLSKD_API_KEY=${SLSKD_API_KEY:-}
+      - SLSKD_DOWNLOADS_DIR=/data/downloads/slskd/complete
+      - SLSKD_INCOMPLETE_DIR=/data/downloads/slskd/incomplete
+      - SLSKD_SHARED_DIR=/data/downloads/aurral
+      # Rescan shares on a timer, so new downloads get shared. Without it slskd only rescans on request.
+      - SLSKD_SHARE_CACHE_RETENTION=${SLSKD_SHARE_RESCAN_MINUTES:-60}
+      # How many peers can download from you at once. Fewer slots use less of your upload.
+      - SLSKD_UPLOAD_SLOTS=${SLSKD_UPLOAD_SLOTS:-20}
+      # Total upload speed cap across all slots, in KiB/s. The default is effectively no cap.
+      - SLSKD_UPLOAD_SPEED_LIMIT=${SLSKD_UPLOAD_SPEED_LIMIT:-1000000}
+      # Refuse distributed network children, which slskd recommends on low spec hosts: every search it receives is re-sent to each child.
+      - SLSKD_SLSK_DNET_NO_CHILDREN=${SLSKD_NO_DISTRIBUTED_CHILDREN:-false}
+    tmpfs:
+      # slskd unpacks native libraries here on start. In memory, a power cut cannot leave a half written copy.
+      - /.net:exec,mode=1777
+    volumes:
+      - ${VOLUMES_DIR:-/srv/volumes}/slskd:/app
+      - ${VOLUMES_DIR:-/srv/volumes}/media:/data
+      - ${VOLUMES_DIR:-/srv/volumes}/portforward:/portforward:ro
+
+  # Optional, profile "tidarr": downloads from Tidal, for Aurral to use as a source. Needs a paid Tidal account.
+  tidarr:
+    profiles: ["tidarr"]
+    image: cstaelen/tidarr:${TIDARR_TAG:-latest}
+    restart: unless-stopped
+    network_mode: "service:gluetun"
+    depends_on:
+      gluetun:
+        condition: service_healthy
+    labels:
+      - deunhealth.restart.on.unhealthy=true
+    healthcheck:
+      # Tidarr answers, and any reply from gluetun's control port means this still shares gluetun's live network.
+      test: ["CMD-SHELL", "curl -sf -o /dev/null -m 5 http://localhost:8484/api/is-auth-active && curl -s -o /dev/null -m 5 http://127.0.0.1:8000/"]
+      interval: 30s
+      timeout: 15s
+      retries: 3
+      start_period: 60s
+    environment:
+      - PUID=${PUID:-1000}
+      - PGID=${PGID:-1000}
+      - UMASK=0022
+      # Unset leaves the web UI open to anyone who can reach port 8484.
+      - ADMIN_PASSWORD=${TIDARR_ADMIN_PASSWORD:-}
+      # Pause the queue after this many downloads, for DOWNLOAD_BATCH_DELAY minutes. Empty means no pause.
+      - DOWNLOAD_BATCH_SIZE=${TIDARR_BATCH_SIZE:-}
+      - DOWNLOAD_BATCH_DELAY=${TIDARR_BATCH_DELAY:-}
+    volumes:
+      - ${VOLUMES_DIR:-/srv/volumes}/tidarr:/shared
+      # Downloads Aurral asks for. Tidarr reports them under /downloads, which Aurral maps to /data/downloads/tidarr/complete.
+      - ${VOLUMES_DIR:-/srv/volumes}/media/downloads/tidarr/complete:/shared/nzb_downloads
+      # Downloads started from Tidarr's own web UI. Aurral does not import these.
+      - ${VOLUMES_DIR:-/srv/volumes}/media/downloads/tidarr/manual:/music
+
+  # Optional, profile "portforward": keeps a VPN port forward for slskd through a provider script.
+  # It runs inside the tunnel with no Docker access. wg-resolve applies port changes.
+  portforward:
+    profiles: ["portforward"]
+    build: ./portforward
+    image: musicbox-portforward
+    restart: unless-stopped
+    network_mode: "service:gluetun"
+    depends_on:
+      gluetun:
+        condition: service_healthy
+    labels:
+      - deunhealth.restart.on.unhealthy=true
+    healthcheck:
+      # Any reply from gluetun's control port means this still shares gluetun's live network.
+      test: ["CMD", "curl", "-s", "-o", "/dev/null", "-m", "5", "http://127.0.0.1:8000/"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 30s
+    entrypoint: ["/usr/local/bin/portforward"]
+    environment:
+      - DEFAULT_PORT=${SLSK_LISTEN_PORT:-50300}
+    volumes:
+      - ./scripts/portforward:/usr/local/bin/portforward:ro
+      - ${PORTFORWARD_PROVIDER:-./private/portforward.sh}:/provider:ro
+      - ${PORTFORWARD_SECRET:-./private/portforward-secret}:/secret:ro
+      - ${VOLUMES_DIR:-/srv/volumes}/portforward:/state
+
+  deunhealth:
+    image: qmcgaw/deunhealth:v0.3.0
+    restart: unless-stopped
+    depends_on: [socket-proxy]
+    networks: [docker-api]
+    environment:
+      - DOCKER_HOST=tcp://socket-proxy:2375
+
+  caddy:
+    profiles: ["https"]
+    build:
+      context: ./caddy
+      args:
+        DNS_PLUGIN: ${CADDY_DNS_PLUGIN:-}
+    image: musicbox-caddy
+    restart: unless-stopped
+    ports:
+      - "80:80"
+      - "443:443"
+    environment:
+      - HTTPS_DOMAIN=${HTTPS_DOMAIN:-}
+      - ACME_CHALLENGE=${ACME_CHALLENGE:-dns}
+      - ACME_DNS=${ACME_DNS:-}
+    volumes:
+      - ./caddy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - ${VOLUMES_DIR:-/srv/volumes}/caddy/data:/data
+      - ${VOLUMES_DIR:-/srv/volumes}/caddy/config:/config
+
+  # Runs with the slskd profile.
+  slskd-cleanup:
+    profiles: ["slskd"]
+    image: busybox:stable
+    restart: unless-stopped
+    network_mode: none
+    user: "${PUID:-1000}:${PGID:-1000}"
+    environment:
+      - SLSKD_CLEANUP_DAYS=${SLSKD_CLEANUP_DAYS:-7}
+    # Aurral copies finished files out of slskd's complete folder and leaves the originals.
+    command:
+      - sh
+      - -c
+      - |
+        while true; do
+          find /complete -mindepth 1 -type f -mmin +$$((SLSKD_CLEANUP_DAYS * 1440)) -delete
+          find /complete -mindepth 1 -depth -type d -empty -mmin +60 -delete
+          sleep 3600
+        done
+    volumes:
+      - ${VOLUMES_DIR:-/srv/volumes}/media/downloads/slskd/complete:/complete
+
+networks:
+  # No route out: only the socket proxy and the services that use it.
+  docker-api:
+    internal: true
