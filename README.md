@@ -23,7 +23,7 @@ A Docker Compose stack that runs [Aurral](https://github.com/lklynet/aurral) for
      ${VOLUMES_DIR}/media, mounted at /data in each app
 
    Outside the tunnel: wg-resolve, socket-proxy, deunhealth,
-   slskd-cleanup (with slskd)
+   slskd-cleanup (with slskd), backup and backup-scheduler (optional)
 ```
 
 * **gluetun** runs the VPN. If the tunnel drops, the apps lose internet rather than leak traffic.
@@ -36,6 +36,7 @@ A Docker Compose stack that runs [Aurral](https://github.com/lklynet/aurral) for
 * **socket-proxy** is the only service with the Docker socket, and it only allows listing, start and restart. See Docker access in `docs/stack.md`.
 * **deunhealth** restarts an app behind gluetun if its healthcheck fails, for example after losing gluetun's network.
 * **slskd-cleanup** (with slskd) deletes slskd's own copies of finished downloads after `SLSKD_CLEANUP_DAYS`, since Aurral copies them into its Library.
+* **backup** (optional, profile `backup`) mirrors Aurral's Library to an SMB share on a schedule, nightly by default. Docker mounts the share only while it runs.
 
 The web UIs listen on 127.0.0.1 only by default. Reach Aurral through the HTTPS frontend, or set `BIND_ADDRESS=0.0.0.0` in `.env` to open all of them to the network. `SLSKD_BIND_ADDRESS` and `TIDARR_BIND_ADDRESS` open one alone. Otherwise use an SSH tunnel: `ssh -N -L 5030:localhost:5030 <host>`, then open `http://localhost:5030`. The top of `.env.example` lists every port.
 
@@ -46,7 +47,7 @@ Nothing runs on the host but Docker.
 * A Linux host with Docker and the Compose plugin, on x86_64 or 64-bit ARM.
 * `/dev/net/tun` on the host.
 * A WireGuard config from a VPN provider. Port forwarding is optional but helps slskd.
-* Optional: a paid Tidal account for Tidarr, and a domain with a DNS provider Caddy supports for HTTPS.
+* Optional: a paid Tidal account for Tidarr, a domain with a DNS provider Caddy supports for HTTPS, and an SMB share such as a NAS for backups.
 
 ## Quick start
 
@@ -75,7 +76,7 @@ In your copy of this repo:
    * set **Settings > Library** to `/data/downloads/aurral`
    * with slskd, add it under **Settings > Downloads > Add source > slskd**, with URL `http://localhost:5030` and `SLSKD_API_KEY` from `.env`
 
-Tidarr, HTTPS and port forwarding each have a setup section in `docs/stack.md`.
+Tidarr, HTTPS, port forwarding and backup each have a setup section in `docs/stack.md`.
 
 ## Repo layout
 
@@ -87,6 +88,7 @@ Tidarr, HTTPS and port forwarding each have a setup section in `docs/stack.md`.
 | `scripts/portforward` | yes | What the portforward service runs |
 | `portforward/` | yes | Image for the portforward service |
 | `caddy/` | yes | Image and config for the HTTPS frontend |
+| `backup/` | yes | Image for the backup service |
 | `INSTALL.md` | yes | Step by step setup guide |
 | `docs/` | yes | Design, deploy and operations notes |
 | `.env` | no | This install's settings and secrets |
@@ -95,5 +97,5 @@ Tidarr, HTTPS and port forwarding each have a setup section in `docs/stack.md`.
 ## Docs
 
 * [Install](INSTALL.md): step by step setup, from requirements to a working stack.
-* [Stack](docs/stack.md): design, setup, slskd, Tidarr, HTTPS, restarts, known issues, Docker access, the VPN config, switching servers and port forwarding.
+* [Stack](docs/stack.md): design, setup, slskd, Tidarr, HTTPS, backup, restarts, known issues, Docker access, the VPN config, switching servers and port forwarding.
 * [Deploy](docs/deploy.md): syncing a local copy to the host.

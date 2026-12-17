@@ -265,6 +265,64 @@ services:
     volumes:
       - ${VOLUMES_DIR:-/srv/volumes}/media/downloads/slskd/complete:/complete
 
+  # Optional, profile "backup": mirrors the Library to an SMB share, then exits. backup-scheduler starts it
+  # on BACKUP_SCHEDULE. Docker mounts the share only while it runs, so the NAS is unmounted the rest of the day.
+  backup:
+    profiles: ["backup"]
+    build: ./backup
+    image: musicbox-backup
+    restart: "no"
+    network_mode: none
+    user: "${PUID:-1000}:${PGID:-1000}"
+    environment:
+      - BACKUP_SMB_DIR=${BACKUP_SMB_DIR:-}
+    command:
+      - sh
+      - -c
+      - |
+        if [ -z "$$BACKUP_SMB_DIR" ]; then
+          echo "BACKUP_SMB_DIR is not set. Mirroring to the share's top folder would delete everything else there."
+          exit 1
+        fi
+        if [ -z "$$(ls -A /library)" ]; then
+          echo "the Library is empty, so the backup is left as it is"
+          exit 1
+        fi
+        exec rsync -rt --delete --mkpath --modify-window=1 --itemize-changes --stats /library/ "/nas/$$BACKUP_SMB_DIR/"
+    volumes:
+      - ${VOLUMES_DIR:-/srv/volumes}/media/downloads/aurral:/library:ro
+      - backup-nas:/nas
+
+  # Runs with the backup profile. Starts the backup container on BACKUP_SCHEDULE, a cron expression in the host's time zone.
+  backup-scheduler:
+    profiles: ["backup"]
+    image: docker:29-cli
+    restart: unless-stopped
+    depends_on: [socket-proxy]
+    networks: [docker-api]
+    environment:
+      - DOCKER_HOST=tcp://socket-proxy:2375
+      - BACKUP_SCHEDULE=${BACKUP_SCHEDULE:-0 3 * * *}
+    entrypoint:
+      - sh
+      - -c
+      - |
+        project=$$(docker inspect -f '{{index .Config.Labels "com.docker.compose.project"}}' "$$HOSTNAME")
+        echo "$$BACKUP_SCHEDULE echo starting the backup > /proc/1/fd/1; DOCKER_HOST=$$DOCKER_HOST docker start $$project-backup-1 > /dev/null 2> /proc/1/fd/2" | crontab -
+        echo "backup schedule: $$BACKUP_SCHEDULE"
+        exec crond -f -d 8
+    volumes:
+      - /etc/localtime:/etc/localtime:ro
+
+volumes:
+  # The NAS share, mounted by Docker on the host. Docker keeps these settings from when it first created the
+  # volume, so after changing any BACKUP_SMB_ setting remove the volume as docs/stack.md describes.
+  backup-nas:
+    driver_opts:
+      type: cifs
+      device: "//${BACKUP_SMB_ADDR:-}/${BACKUP_SMB_SHARE:-}"
+      o: "addr=${BACKUP_SMB_ADDR:-},username=${BACKUP_SMB_USERNAME:-},password=${BACKUP_SMB_PASSWORD:-},vers=${BACKUP_SMB_VERSION:-3.0},uid=${PUID:-1000},gid=${PGID:-1000},file_mode=0644,dir_mode=0755"
+
 networks:
   # No route out: only the socket proxy and the services that use it.
   docker-api:

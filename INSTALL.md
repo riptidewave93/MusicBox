@@ -17,6 +17,7 @@ Optional:
 * Port forwarding from your VPN provider. slskd finds more sources with a forwarded port.
 * A paid Tidal subscription, for Tidarr.
 * A domain whose DNS provider has a [caddy-dns](https://github.com/caddy-dns) plugin, for HTTPS. Without such a provider, the domain needs ports 80 and 443 open from the internet instead.
+* An SMB share, such as a NAS, for nightly backups of the music.
 
 Soulseek needs no signup. slskd registers your username the first time it logs in.
 
@@ -30,6 +31,7 @@ Aurral runs on its own and downloads with its built in yt-dlp. Each optional ser
 | `tidarr` | Tidal downloader in FLAC. Needs a paid Tidal account. |
 | `portforward` | Keeps a VPN port forward open for slskd. Needs a script for your provider. |
 | `https` | Caddy serving Aurral on port 443 with a Let's Encrypt certificate. |
+| `backup` | Mirrors the music library to an SMB share on a schedule, nightly by default. |
 
 `slskd` is a good place to start. You can add the others later.
 
@@ -138,6 +140,7 @@ Each of these has its own section in [docs/stack.md](docs/stack.md):
 | Tidarr | Sign in to Tidal from Tidarr's web UI, then add it as a source in Aurral. Do not skip the path mapping step, or every Tidarr download fails to import. |
 | HTTPS | Set `HTTPS_DOMAIN`, `CADDY_DNS_PLUGIN` and `ACME_DNS` in `.env`, and point the domain's DNS at the host. |
 | Port forwarding | Write a small provider script for your VPN, or set a forwarded port by hand in `SLSK_LISTEN_PORT`. |
+| Backup | Create an SMB user on your NAS, then set the `BACKUP_SMB_` settings and `BACKUP_SCHEDULE` in `.env`. |
 
 ## Updating
 

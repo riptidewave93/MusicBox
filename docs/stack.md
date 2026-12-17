@@ -30,7 +30,7 @@ Data lives in host folders rather than named Docker volumes, so it is easy to ba
 
 ## Setup
 
-1. Copy `.env.example` to `.env` and edit it. `COMPOSE_PROFILES` lists the optional services to run: `slskd`, `tidarr`, `portforward` and `https`. Left empty, Aurral runs alone with its built in yt-dlp.
+1. Copy `.env.example` to `.env` and edit it. `COMPOSE_PROFILES` lists the optional services to run: `slskd`, `tidarr`, `portforward`, `https` and `backup`. Left empty, Aurral runs alone with its built in yt-dlp.
 2. Create the data folders, owned by `PUID` and `PGID`, under `${VOLUMES_DIR}`: `aurral/config` and `media/downloads/aurral`, plus `slskd`, `media/downloads/slskd/complete` and `media/downloads/slskd/incomplete` with slskd.
 3. Put a WireGuard config from your VPN provider at the `WG_CONFIG` path, with `chmod 600`. Its `Endpoint` may be a hostname.
 4. Run `docker compose up -d` and open `http://localhost:3001`. gluetun waits for wg-resolve to write its config first.
@@ -100,6 +100,23 @@ The optional `caddy` service serves Aurral at `https://${HTTPS_DOMAIN}` with a L
 * `docker compose up -d` builds the Caddy image with the plugin on first start. Certificates live in `${VOLUMES_DIR}/caddy/data`.
 * Caddy proxies to `gluetun:3001` on the Compose network, so it works with Aurral bound to 127.0.0.1.
 
+## Backup
+
+The optional `backup` service (profile `backup`) mirrors Aurral's Library folder, `media/downloads/aurral`, to an SMB share such as a NAS. slskd's and Tidarr's download folders are left out, because Aurral copies what it keeps into the Library.
+
+1. On the NAS, create a user that can write to the target folder.
+2. Set the `BACKUP_SMB_` settings in `.env`, add `backup` to `COMPOSE_PROFILES`, and run `docker compose up -d`.
+3. That first `up` runs a backup straight away. Check it with `docker compose logs backup`.
+
+* `backup-scheduler` starts the backup container on `BACKUP_SCHEDULE`, a cron expression in the host's time zone. The default, `0 3 * * *`, is daily at 03:00. Weekly on Sunday is `0 3 * * 0` and monthly on the 1st is `0 3 1 * *`. It reaches Docker through the socket proxy, like wg-resolve, and its log shows each start.
+* Docker mounts the share on the host when the backup container starts and unmounts it when the container exits, so the share is only mounted during a backup. The container itself has no network and no extra privileges.
+* The mount comes from the host, so backup traffic goes over the LAN, not the VPN.
+* It is a mirror: files removed from the Library are removed from the share at the next run. Keep snapshots or versions on the NAS to recover from a mistake. It refuses to run if the Library folder is empty, or if `BACKUP_SMB_DIR` is empty, which would mirror into the share's top folder.
+* Each `docker compose up -d` also runs a backup, as it starts the stopped container.
+* Its log lists every file copied or deleted, then rsync's totals. The first run copies the whole Library.
+* Docker stores the share settings, password included, in the `backup-nas` volume when it is first used, and never updates them. After changing a `BACKUP_SMB_` setting, run `docker compose rm -f backup`, then `docker volume rm <project>_backup-nas` (such as `musicbox_backup-nas`), then `docker compose up -d`. Removing the volume does not touch the files on the share.
+* `vers=3.0` suits most NASes. Set `BACKUP_SMB_VERSION` if yours needs another.
+
 ## Restarts and reboots
 
 * Every service uses `restart: unless-stopped`, and the Docker service must be enabled at boot (`systemctl is-enabled docker`).
@@ -128,7 +145,7 @@ Anything holding the Docker socket can create a privileged container and take ov
 * Allowed: listing and inspecting containers, events, start, and restart (which also allows stop and kill).
 * Refused with 403: creating containers, exec, images, volumes, networks, and everything else.
 
-wg-resolve and deunhealth set `DOCKER_HOST=tcp://socket-proxy:2375` and share the internal `docker-api` network with it, which has no route out. A compromised one of them could still restart or stop containers and read their settings, including environment secrets, but could not take over the host. portforward has no Docker access at all.
+wg-resolve, deunhealth and backup-scheduler set `DOCKER_HOST=tcp://socket-proxy:2375` and share the internal `docker-api` network with it, which has no route out. A compromised one of them could still restart or stop containers and read their settings, including environment secrets, but could not take over the host. portforward has no Docker access at all.
 
 To check it, run `docker compose exec wg-resolve docker create alpine` (refused) and `docker compose exec wg-resolve docker ps` (allowed).
 
@@ -144,14 +161,15 @@ Written for `docker compose`. The file uses only standard Compose features, so i
 | `ghcr.io/lklynet/aurral:latest` | aurral | The music app |
 | `slskd/slskd:${SLSKD_TAG}` | slskd | Soulseek client, pinned (see Known issues) |
 | `cstaelen/tidarr:${TIDARR_TAG}` | tidarr | Tidal downloader, `latest` unless `TIDARR_TAG` is set |
-| `docker:29-cli` | wg-resolve | Docker CLI to run `scripts/wg-resolve` |
+| `docker:29-cli` | wg-resolve, backup-scheduler | Docker CLI to run `scripts/wg-resolve` and start nightly backups |
 | `lscr.io/linuxserver/socket-proxy:latest` | socket-proxy | Filtered Docker API |
 | `qmcgaw/deunhealth:v0.3.0` | deunhealth | Restarts unhealthy containers |
 | `busybox:stable` | slskd-cleanup | Shell for the cleanup loop |
 | `musicbox-portforward` | portforward | Built from `portforward/Dockerfile`: Alpine with curl and jq |
 | `musicbox-caddy` | caddy | Built from `caddy/Dockerfile`: Caddy with the `CADDY_DNS_PLUGIN` module |
+| `musicbox-backup` | backup | Built from `backup/Dockerfile`: Alpine with rsync |
 
-`docker compose pull` updates the pulled images and `docker compose build --pull` rebuilds the two local ones. `docker compose up -d` then recreates whatever changed.
+`docker compose pull` updates the pulled images and `docker compose build --pull` rebuilds the local ones. `docker compose up -d` then recreates whatever changed.
 
 ## VPN config
 
